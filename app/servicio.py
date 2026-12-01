@@ -258,7 +258,7 @@ class Almacen:
                 mal(f"Esta factura ya tiene un pago QR del banco (transacción {f['ID TRANSACCION']}); no puede ser comunicación interna."
                     + (' Si no corresponde, use «Deshacer» en la pantalla de revisión.' if e == 'CONFIRMADA POR CAJERO' else '')); continue
             if e == 'COMUNICACIÓN INTERNA': mal(f'La factura {nf} ya fue reclasificada a mano como comunicación interna; deshaga ese respaldo si prefiere usar la plantilla.'); continue
-            if e not in OBSERVADAS: mal(f"La factura {nf} tiene un estado que no permite reclasificarla ({e})."); continue
+            if e not in OBSERVADAS: mal(f"La factura {nf} ya está resuelta ({txt_estado(e).lower()}); no puede ser comunicación interna."); continue
             otra = next((o for o, d in recl.items() if d['banco'] == banco and catalogo.normalizar_codigo(d['codigo']) == cn), None)
             if otra: mal(f'El código {cn} de {banco} ya está registrado en la factura {otra} de este cierre.'); continue
             c = self.conflictos_ci_banco(banco, cn, excluir)
@@ -283,13 +283,13 @@ class Almacen:
         if nf not in f.index: raise ErrorUsuario('No se encontró la factura.')
         estado = f.loc[nf, 'estado_conciliacion']
         if estado not in OBSERVADAS:
-            raise ErrorUsuario(f'La factura {nf} no está en Observadas (está {estado}). Para cambiarla, primero deshaga su respaldo actual.')
+            raise ErrorUsuario(f'La factura {nf} no está en Observadas (ya está {txt_estado(estado).lower()}). Para cambiarla, primero use «Deshacer» en esa factura.')
         nuevo = json.loads(json.dumps(est))
         for k, v in (('reclasificaciones', {}), ('respaldos_manuales', [])): nuevo.setdefault(k, v)
         if catalogo.es_qr(banco):
             if not codigo: raise ErrorUsuario('Escriba el número de transacción del reporte QR del banco.')
             if estado == 'POR CONFIRMAR':
-                raise ErrorUsuario(f'La factura {nf} ya tiene un movimiento del banco sugerido: use «Sí, corresponde», o reclasifíquela con otro banco.')
+                raise ErrorUsuario(f'La factura {nf} ya tiene un pago del banco por confirmar: use «Sí, corresponde», o registre un depósito de otro banco.')
             nuevo['elecciones'][nf] = codigo
             if nf not in nuevo['respaldos_manuales']: nuevo['respaldos_manuales'].append(nf)
             r2 = self.conciliar(bid, nuevo); f2 = r2['facturas'].set_index('Número Factura')
@@ -327,7 +327,7 @@ class Almacen:
         if e == 'CONFIRMADA POR CAJERO':
             raise ErrorUsuario(f'La factura {nf} ya fue confirmada: primero use «Deshacer» y luego «No corresponde».')
         if e != 'POR CONFIRMAR':
-            raise ErrorUsuario(f'La factura {nf} no tiene una coincidencia dudosa para descartar (está {e}).')
+            raise ErrorUsuario(f'La factura {nf} no tiene un pago por confirmar para descartar (ya está {txt_estado(e).lower()}).')
         idt = str(f.loc[nf, 'ID TRANSACCION']); titular = str(f.loc[nf, 'TITULAR ORIGEN'])
         nuevo = json.loads(json.dumps(est)); nuevo.setdefault('rechazos', {})
         lista = nuevo['rechazos'].setdefault(nf, [])
@@ -342,7 +342,7 @@ class Almacen:
         if not ids: raise ErrorUsuario(f'La factura {nf} no tiene pagos descartados.')
         res = self.conciliar(bid, est); f = res['facturas'].set_index('Número Factura')
         if nf in f.index and f.loc[nf, 'estado_conciliacion'] not in OBSERVADAS:
-            raise ErrorUsuario(f'La factura {nf} ya tiene respaldo ({f.loc[nf, "estado_conciliacion"]}). Primero use «Deshacer» y luego «Deshacer descarte».')
+            raise ErrorUsuario(f'La factura {nf} ya tiene respaldo ({txt_estado(f.loc[nf, "estado_conciliacion"]).lower()}). Primero use «Deshacer» y luego «Deshacer descarte».')
         nuevo = json.loads(json.dumps(est)); nuevo['rechazos'].pop(nf, None)
         return nuevo, ids
 
@@ -909,7 +909,7 @@ def total_conceptos(lista):
 
 def evaluar(res):
     """Regla de presentacion: Estado QR == CUADRA (ya sin las C.I. reclasificadas), diferencia de tarjetas == 0 y todas las C.I. con codigo valido."""
-    t = res['totales']; razones = []
+    t = res['totales']; razones = []; pend_ci = []; otros = []
     dt = round(t['Diferencia tarjeta (declarada - sistema)'], 2)
     if t['Estado QR'] == 'PENDIENTE DE CONFIRMACIÓN':
         razones.append(f"Hay facturas QR por confirmar o asignar (diferencia QR Bs {t['Diferencia QR']:,.2f}).")
@@ -917,21 +917,23 @@ def evaluar(res):
         razones.append(f"El QR no cuadra: faltan Bs {t['Diferencia QR']:,.2f} sin respaldo del banco.")
     if abs(dt) >= 0.005:
         razones.append(f"Las tarjetas no cuadran: declaró Bs {t['Tarjeta declarada']:,.2f} y el sistema registra Bs {t['Tarjeta según sistema']:,.2f} (diferencia Bs {dt:,.2f}).")
-    if t['fecha_cierre'] is None: razones.append('No hay facturas válidas en el movimiento del cajero.')
+    if t['fecha_cierre'] is None:
+        razones.append('No hay facturas válidas en el movimiento del cajero.'); otros.append('No hay facturas válidas en el movimiento del cajero.')
     vistos = {}
+    def ci_mal(nf, texto): razones.append(texto); pend_ci.append({'factura': str(nf), 'texto': texto})
     for r in res.get('ci', []):
         ok, msg, cn = catalogo.validar_codigo(r['banco'], r['codigo'])
-        if not ok: razones.append(f"Comunicación interna de la factura {r['factura']}: {msg}")
+        if not ok: ci_mal(r['factura'], f"Comunicación interna de la factura {r['factura']}: {msg}")
         elif (r['banco'], cn) in vistos:
-            razones.append(f"El código {cn} de {r['banco']} está repetido en las facturas {vistos[(r['banco'], cn)]} y {r['factura']}.")
+            ci_mal(r['factura'], f"El código {cn} de {r['banco']} está repetido en las facturas {vistos[(r['banco'], cn)]} y {r['factura']}.")
         else: vistos[(r['banco'], cn)] = r['factura']
         if ok and r['banco'] == catalogo.BANCO_BANECO_CI and cn in ids_reporte_qr(res):
-            razones.append(f"Comunicación interna de la factura {r['factura']}: " + catalogo.MSG_BANECO_EN_REPORTE)
+            ci_mal(r['factura'], f"Comunicación interna de la factura {r['factura']}: " + catalogo.MSG_BANECO_EN_REPORTE)
     if t['Estado QR'] == 'NO CUADRA' or (t['Estado QR'] == 'CUADRA' and abs(dt) >= 0.005): nivel = 'rojo'
     elif t['Estado QR'] == 'PENDIENTE DE CONFIRMACIÓN': nivel = 'ambar'
     else: nivel = 'verde'
     if razones and nivel == 'verde': nivel = 'rojo'
-    return {'presentable': not razones, 'razones': razones, 'nivel': nivel}
+    return {'presentable': not razones, 'razones': razones, 'nivel': nivel, 'ci': pend_ci, 'otros': otros}
 
 
 TIPO_FORMATO = 'FORMATO'
@@ -991,3 +993,120 @@ def notas_descartes(res):
         else: fin = '; la factura no tiene respaldo asignado.'
         out.append({'factura': nf, 'id': d['id'], 'titular': d['titular'], 'texto': base + fin})
     return out
+
+
+# ---------------- lenguaje simple: SOLO para la pantalla del borrador de la cajera ----------------
+# Los estados internos (SIN RESPALDO, POR CONFIRMAR, ...) no cambian en la base de datos, cierre.json, PDF ni Excel.
+TXT_ESTADO = {
+    'SIN RESPALDO': 'No se encontró el pago en el banco',
+    'POR CONFIRMAR': 'Necesita su confirmación',
+    'AMBIGUO': 'Hay más de un pago posible: elija cuál',
+    'CONFIRMADA POR CAJERO': 'Confirmada por usted',
+    'CONCILIADA': 'Conciliada',
+    'COMUNICACIÓN INTERNA': 'Comunicación interna',
+    'TARJETA': 'Tarjeta',
+}
+TXT_ESTADO_CIERRE = {'CUADRA': 'Todo cuadra: ya puede presentar', 'PENDIENTE DE CONFIRMACIÓN': 'Falta su confirmación', 'NO CUADRA': 'Faltan facturas por resolver'}
+_PALABRAS_VACIAS = {'DE', 'DEL', 'LA', 'LAS', 'LOS', 'EL', 'Y', 'E', 'SRL', 'SA', 'LTDA'}
+
+
+def txt_estado(e):
+    """Estado interno de una factura -> frase simple para la cajera (si no hay equivalente, el mismo texto)."""
+    return TXT_ESTADO.get(e, e)
+
+
+def _s(n, uno, varios): return uno if n == 1 else varios
+
+
+def palabras_compartidas(titular, cliente, estudiante):
+    """Palabras del titular del banco que tambien estan en la razon social o el estudiante (mismo criterio del motor: sin tildes, mayusculas).
+    Devuelve las palabras tal como las escribe el banco, sin repetir y sin conectores ni palabras de 1-2 letras."""
+    tg = set(motor.norm(cliente)) | set(motor.norm(estudiante)); out = []
+    for pieza in str(titular or '').split():
+        nt = motor.norm(pieza)
+        if len(nt) == 1 and len(nt[0]) >= 3 and nt[0] not in _PALABRAS_VACIAS and nt[0] in tg and pieza not in out: out.append(pieza)
+    return out
+
+
+def motivo_confirmacion(titular, cliente, estudiante):
+    """Por que se le pide confirmar: 'el monto coincide y comparten ...' o 'el monto coincide pero el nombre ... no es igual ...'."""
+    pal = palabras_compartidas(titular, cliente, estudiante)
+    if pal: return 'el monto coincide y comparten el apellido o palabras del nombre: ' + ', '.join(pal)
+    return 'el monto coincide pero el nombre del pagador no es igual al del cliente'
+
+
+def frase_qr(n, monto, solo_confirmar=False):
+    """Frase del faltante QR: 'Faltan 3 facturas por resolver (Bs 2,950.05)' / 'Falta su confirmación en 2 facturas (Bs 1,000.00)'."""
+    m = f"{monto:,.2f}"
+    if solo_confirmar: return f"Falta su confirmación en {n} {_s(n, 'factura', 'facturas')} (Bs {m})"
+    return f"{_s(n, 'Falta', 'Faltan')} {n} {_s(n, 'factura', 'facturas')} por resolver (Bs {m})"
+
+
+def armar_panel(res, ev):
+    """Panel «¿Qué falta para cerrar?»: pendientes en palabras simples, calculados con lo mismo que decide si se puede presentar.
+    `ev` es el resultado de evaluar() (con los motivos extra que agregue la pantalla en ev['otros']).
+    Devuelve {listo, nivel, estado, titular, frase, n, monto, pend, n_otros}. pend: dicts con 'tipo' = factura | tarjetas | ci | otro."""
+    t = res['totales']; f = res['facturas']; items = []
+    qr = f[f['Tipo (motor)'] == 'QR']; obs = qr[qr['estado_conciliacion'].isin(OBSERVADAS)]
+    monto = round(float(obs['Monto'].sum()), 2); n = len(obs)
+    for _, r in obs.iterrows():
+        e = r['estado_conciliacion']; nf = str(r['Número Factura'])
+        if e == 'POR CONFIRMAR': motivo = f"Necesita su confirmación: el pago está a nombre de {r['TITULAR ORIGEN']}"
+        elif e == 'AMBIGUO':
+            k = len([c for c in candidatos(res, nf) if not c['descartado']]); motivo = f"Hay {k} pagos posibles: elija cuál" if k > 1 else 'Hay más de un pago posible: elija cuál'
+        else: motivo = 'No se encontró el pago en el banco'
+        items.append({'tipo': 'factura', 'nf': nf, 'cliente': r['Razon Social'], 'monto': float(r['Monto']), 'estado': e, 'motivo': motivo, 'ancla': f'fact-{nf}'})
+    dt = round(t['Diferencia tarjeta (declarada - sistema)'], 2)
+    if abs(dt) >= 0.005:
+        items.append({'tipo': 'tarjetas', 'texto': f"El total de tarjetas declarado (Bs {t['Tarjeta declarada']:,.2f}) no coincide con el del sistema (Bs {t['Tarjeta según sistema']:,.2f})", 'ancla': 'corregir-tarjeta'})
+    for c in ev.get('ci', []): items.append({'tipo': 'ci', 'nf': c['factura'], 'texto': c['texto'], 'ancla': f"fact-{c['factura']}"})
+    for o in ev.get('otros', []): items.append({'tipo': 'otro', 'texto': o})
+    n_otros = len(items) - n
+    solo_conf = n > 0 and t['Estado QR'] == 'PENDIENTE DE CONFIRMACIÓN'
+    frase = frase_qr(n, monto, solo_conf) if n else ''
+    listo = ev['presentable'] and not items
+    if listo: titular = 'Todo cuadra: ya puede presentar su cierre'
+    elif n: titular = frase
+    elif n_otros == 1:
+        i = items[0]
+        titular = {'tarjetas': 'Falta corregir el total de tarjetas', 'ci': 'Falta corregir una comunicación interna'}.get(i['tipo'], 'Hay un problema que impide presentar')
+    else: titular = f"Faltan {n_otros} cosas por resolver antes de presentar"
+    estado = {'verde': 'CUADRA', 'ambar': 'PENDIENTE DE CONFIRMACIÓN', 'rojo': 'NO CUADRA'}[ev['nivel']]
+    return {'listo': listo, 'nivel': ev['nivel'], 'estado': estado, 'titular': titular, 'frase': frase, 'n': n, 'monto': monto, 'pend': items, 'n_otros': n_otros}
+
+
+def frase_falta(p):
+    """Cierre de los avisos: cuanto falta (o 'Ya no falta nada')."""
+    if p['listo']: return 'Ya no falta nada: puede presentar su cierre.'
+    partes = []
+    if p['n']: partes.append(p['frase'] + '.')
+    otros = [i for i in p['pend'] if i['tipo'] != 'factura']
+    if any(i['tipo'] == 'tarjetas' for i in otros): partes.append(('Además, falta' if p['n'] else 'Falta') + ' corregir el total de tarjetas.')
+    k = len([i for i in otros if i['tipo'] in ('ci', 'otro')])
+    if k: partes.append(('Además, hay' if p['n'] or any(i['tipo'] == 'tarjetas' for i in otros) else 'Hay') + f" {k} {_s(k, 'problema', 'problemas')} por revisar antes de presentar.")
+    return ' '.join(partes)
+
+
+def decisiones(res, est):
+    """Lo que la cajera decidio en este borrador, para la seccion «Lo que usted decidió»: lista de dicts
+    {tipo, nf, texto, deshacer} donde deshacer = 'deshacer' | 'deshacer-descarte' (ruta del borrador)."""
+    f = res['facturas'].set_index('Número Factura'); ci = {str(r['factura']): r for r in res.get('ci', [])}
+    desc = {}
+    for d in res.get('descartes', []): desc.setdefault(str(d['factura']), []).append(d)
+    pl = set(est.get('plantilla_origen') or []); out = []
+    for nf, r in f.iterrows():
+        nf = str(nf); e = r['estado_conciliacion']
+        antes = ''.join(f" Antes descartó el pago {d['id']} de {d['titular']}." for d in desc.get(nf, []))
+        if e == 'CONFIRMADA POR CAJERO':
+            if r['nivel'] == 'RESPALDO MANUAL': txt = f"Factura {nf}: registró a mano el pago {r['ID TRANSACCION']} de {r['TITULAR ORIGEN']}."
+            elif r['nivel'] == 'ELECCIÓN CAJERO': txt = f"Factura {nf}: eligió el pago {r['ID TRANSACCION']} de {r['TITULAR ORIGEN']}."
+            else: txt = f"Factura {nf}: confirmó que el pago {r['ID TRANSACCION']} de {r['TITULAR ORIGEN']} corresponde."
+            out.append({'tipo': 'pago', 'nf': nf, 'texto': txt + antes, 'deshacer': 'deshacer'})
+        elif e == 'COMUNICACIÓN INTERNA' and nf in ci:
+            c = ci[nf]; origen = ' (desde la plantilla)' if nf in pl else ''
+            out.append({'tipo': 'ci', 'nf': nf, 'texto': f"Factura {nf}: la registró como comunicación interna, {c['banco']} {c['codigo']}{origen}." + antes, 'deshacer': 'deshacer'})
+        elif e in OBSERVADAS:
+            if desc.get(nf):
+                out.append({'tipo': 'descarte', 'nf': nf, 'deshacer': 'deshacer-descarte',
+                            'texto': f"Factura {nf}: descartó " + ' y '.join(f"el pago {d['id']} de {d['titular']}" for d in desc[nf]) + '.'})
+    return sorted(out, key=lambda x: _clave_factura(x['nf']))

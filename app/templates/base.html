@@ -34,7 +34,7 @@
   </div>
 </header>
 <main class="contenedor">
-  {% if flash %}<div class="aviso aviso-{{ flash.tipo }}" role="status">{{ flash.msg }}</div>{% endif %}
+  {% if flash %}<div class="aviso aviso-{{ flash.tipo }} flash" id="aviso" tabindex="-1" role="status"><span class="flash-ico" aria-hidden="true">{{ '✔' if flash.tipo == 'ok' else ('ℹ' if flash.tipo == 'info' else '⚠') }}</span><span class="flash-msg">{{ flash.msg }}</span>{% if flash.deshacer and flash.bid %}<form method="post" action="/borrador/{{ flash.bid }}/{{ flash.deshacer.accion }}" class="flash-acc"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="factura" value="{{ flash.deshacer.factura }}"><button class="btn btn-sec btn-sm" type="submit">Deshacer</button></form>{% endif %}<button type="button" class="flash-x" data-cerrar-aviso aria-label="Cerrar aviso">×</button></div>{% endif %}
   {% block contenido %}{% endblock %}
 </main>
 <script src="/static/app.js"></script>

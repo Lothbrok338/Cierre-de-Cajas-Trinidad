@@ -1,19 +1,51 @@
 {% extends 'base.html' %}
+{% from '_componentes.html' import pasos, guia %}
 {% block titulo %}Revisión del cierre{% endblock %}
-{% macro post_form(accion, nf, texto, clase='btn-prim', idt='') %}
+{% macro post_form(accion, nf, texto, clase='btn-prim', idt='', tam='btn-sm') %}
 <form method="post" action="/borrador/{{ bid }}/{{ accion }}" class="en-linea">
   <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="factura" value="{{ nf }}">
   {% if idt %}<input type="hidden" name="id_transaccion" value="{{ idt }}">{% endif %}
-  <button class="btn {{ clase }} btn-sm" type="submit">{{ texto }}</button>
+  <button class="btn {{ clase }} {{ tam }}" type="submit">{{ texto }}</button>
 </form>
 {% endmacro %}
-{% macro tabla_cabecera() %}<thead><tr><th>N° factura</th><th>Cliente / estudiante</th><th class="num">Monto (Bs)</th><th>Estado</th><th>Respaldo</th><th>Acción</th></tr></thead>{% endmacro %}
+{% macro tabla_cabecera() %}<thead><tr><th>N° factura</th><th>Cliente / estudiante</th><th class="num">Monto (Bs)</th><th>Estado</th><th>Pago del banco</th><th>Acción</th></tr></thead>{% endmacro %}
 {% macro celdas_base(f) %}
     <td data-l="N° factura"><strong>{{ f.nf }}</strong><br><small>{{ f.hora | hora }}</small></td>
     <td data-l="Cliente">{{ f.cliente }}<br><small>Estudiante: {{ f.estudiante }}</small></td>
     <td data-l="Monto (Bs)" class="num">{{ f.monto | bs }}</td>
 {% endmacro %}
+{% macro respaldo_manual(f, fuera_qr=false) %}
+<form method="post" action="/borrador/{{ bid }}/respaldo" class="form-manual">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="factura" value="{{ f.nf }}">
+  <label for="banco-{{ f.nf }}">Banco donde se hizo el depósito</label>
+  <select id="banco-{{ f.nf }}" name="banco" required>
+    <option value="">Seleccione…</option>
+    {% for b, etq in BANCOS_UI %}{% if not (b == BANCO_QR and f.estado == 'POR CONFIRMAR') %}<option value="{{ b }}">{{ etq }}</option>{% endif %}{% endfor %}
+  </select>
+  <label for="codigo-{{ f.nf }}">Código de asignación <small>(el que le dio el banco)</small></label>
+  <input id="codigo-{{ f.nf }}" name="codigo" type="text" maxlength="40" required autocomplete="off">
+  <div class="campo-fecha-deposito">
+    <label for="fecha-{{ f.nf }}">Fecha del depósito <small>(opcional; recomendada para BANECO)</small></label>
+    <input id="fecha-{{ f.nf }}" name="fecha_deposito" type="text" inputmode="numeric" maxlength="10" placeholder="dd/mm/aaaa" autocomplete="off">
+  </div>
+  <p class="ayuda">Formato esperado: {% for b in BANCOS %}<br>· {{ REGLAS[b] }}{% endfor %}<br>Si no cumple, se registra igual y Ingresos recibe un aviso para revisarlo.</p>
+  <p class="ayuda"><strong>QR BANECO</strong>: pago de hoy hecho con QR; escriba su número de transacción tal como sale en el reporte del banco que cargó (mismo monto y fecha).<br>
+    <strong>BANECO</strong>: depósito hecho a BANECO en una fecha anterior, que <em>no</em> sale en el reporte QR; queda como <em>comunicación interna</em>.<br>
+    <strong>Otro banco</strong>: depósito a otra cuenta; queda como <em>comunicación interna</em> y Ingresos lo revisa.</p>
+  <button class="btn btn-prim btn-sm" type="submit">Registrar respaldo</button>
+</form>
+{% endmacro %}
+{% macro lista_candidatos(f, elegibles) %}
+<h5 class="op-titulo">Elegir movimiento del banco</h5>
+{% if elegibles %}<p class="ayuda">Estos pagos del banco tienen el mismo monto y la misma fecha, y todavía no se usaron en otra factura. Elija el que corresponde:</p>
+{% else %}<p class="ayuda">No hay pagos del banco del mismo monto sin usar.</p>{% endif %}
+{% if f.candidatos %}<ul class="cands">{% for c in f.candidatos %}
+  <li><div><strong>{{ c.titular }}</strong><br><small>{{ c.hora | hora }} · número de transacción <span class="mono">{{ c.id }}</span></small></div>
+  {% if c.descartado %}<span class="insignia ins-ambar">Descartado por usted</span>{% else %}{{ post_form('asignar', f.nf, 'Asignar', 'btn-prim', c.id) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
+{% endmacro %}
 {% block contenido %}
+{% set recientes = (flash.nfs if flash and flash.nfs else []) %}
+{{ pasos(2) }}
 <div class="encabezado">
   <h1>Revisión del cierre del {{ t.fecha_cierre | fecha }}</h1>
   {% if not origen %}<a class="btn btn-sec" href="/nuevo">Volver a cargar archivos</a>{% endif %}
@@ -25,7 +57,7 @@
   <h2>Corrigiendo el cierre {{ origen.correlativo }} (rechazado por Ingresos)</h2>
   <p class="obs-texto"><strong>Observación de Ingresos:</strong> {{ origen.observacion }}</p>
   <p class="ayuda">Al presentar se creará la versión siguiente, que reemplaza a {{ origen.correlativo }}. El cierre anterior queda guardado como REEMPLAZADO.</p>
-  <details class="desplegable"><summary>Reemplazar archivos originales (opcional)</summary>
+  <details class="desplegable" id="reemplazar-archivos"><summary>Reemplazar archivos originales (opcional)</summary>
     <form method="post" action="/borrador/{{ bid }}/archivos" enctype="multipart/form-data" class="form-archivos">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label for="nuevo-movimiento">Movimiento del cajero <small>(Excel (.xls/.xlsx) o PDF del reporte Ingreso Diario; deje vacío para conservar el actual)</small></label>
@@ -41,15 +73,36 @@
 </section>
 {% endif %}
 
-{% if ev.nivel == 'verde' %}
-<div class="banner banner-verde" role="status"><strong>CUADRA</strong> — puede presentar su cierre</div>
-{% elif ev.nivel == 'ambar' %}
-<div class="banner banner-ambar" role="status"><strong>PENDIENTE DE CONFIRMACIÓN</strong> — confirme las coincidencias marcadas</div>
-{% else %}
-<div class="banner banner-rojo" role="alert"><strong>NO CUADRA</strong> — no puede presentar.
-  {% if t['Estado QR'] == 'NO CUADRA' %}Revise las facturas sin respaldo y averigüe qué pasó (pago no recibido, factura mal registrada, etc.).{% endif %}
-  {% for r in ev.razones %}<div class="banner-razon">{{ r }}</div>{% endfor %}</div>
-{% endif %}
+<section class="falta falta-{{ panel.nivel }}" id="que-falta" aria-labelledby="falta-t" data-estado="{{ panel.estado }}" data-pendientes="{{ panel.pend | length }}">
+  <h2 id="falta-t">¿Qué falta para cerrar?</h2>
+  <p class="falta-titular"><span class="falta-ico" aria-hidden="true">{{ '✔' if panel.listo else ('⚠' if panel.nivel == 'ambar' else '✖') }}</span><strong>{{ panel.titular }}</strong></p>
+  {% if panel.listo %}
+  <p class="falta-sub"><strong>Todo listo.</strong> Cuando quiera, pulse el botón para presentar su cierre.</p>
+  <a class="btn btn-prim btn-grande" href="#presentar">Ir a Presentar</a>
+  {% else %}
+  <p class="falta-sub">Resuelva cada punto de esta lista. Cuando no quede ninguno, podrá presentar su cierre.</p>
+  <ul class="falta-lista">
+    {% for i in panel.pend %}
+    <li class="falta-item falta-{{ i.tipo }}">
+      {% if i.tipo == 'factura' %}
+      <span class="falta-txt"><strong>Factura {{ i.nf }}</strong> · {{ i.cliente }} · <span class="falta-monto">Bs {{ i.monto | bs }}</span><br><span class="falta-motivo">{{ i.motivo }}</span></span>
+      <a class="btn btn-prim btn-sm" href="#{{ i.ancla }}" data-ir="{{ i.ancla }}">Resolver<span class="sr-only"> la factura {{ i.nf }}</span></a>
+      {% elif i.tipo == 'tarjetas' %}
+      <span class="falta-txt">{{ i.texto }}.</span>
+      <a class="btn btn-prim btn-sm" href="#{{ i.ancla }}" data-abrir-tarjeta>Corregir el total de tarjetas</a>
+      {% elif i.tipo == 'ci' %}
+      <span class="falta-txt">{{ i.texto }}</span>
+      <a class="btn btn-prim btn-sm" href="#{{ i.ancla }}" data-ir="{{ i.ancla }}">Resolver<span class="sr-only"> la factura {{ i.nf }}</span></a>
+      {% else %}
+      <span class="falta-txt">{{ i.texto }}</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+{{ guia() }}
 
 {% if alertas_fmt %}
 <section class="alertas-rev" role="alert" aria-label="Alertas de revisión">
@@ -100,14 +153,14 @@
 
 <section class="kpis">
   <div class="kpi"><span class="kpi-t">QR BANECO registrado</span><span class="kpi-v">{{ t['QR registrado'] | bs }}</span><span class="kpi-s">{{ t.n_facturas_qr }} facturas</span></div>
-  <div class="kpi"><span class="kpi-t">QR BANECO conciliado</span><span class="kpi-v">{{ qr_conc | bs }}</span><span class="kpi-s">automático {{ t['QR conciliado automático (CONCILIADA)'] | bs }} + confirmado {{ t['QR confirmado por cajero'] | bs }}</span></div>
-  <div class="kpi {{ 'kpi-ok' if t['Diferencia QR'] | abs < 0.005 else 'kpi-mal' }}"><span class="kpi-t">Diferencia QR</span><span class="kpi-v">{{ t['Diferencia QR'] | bs }}</span><span class="kpi-s">{{ t['Estado QR'] }}</span></div>
-  {% if t['n_COMUNICACIÓN INTERNA'] %}<div class="kpi"><span class="kpi-t">Comunicaciones internas</span><span class="kpi-v">{{ t['C.I. según sistema'] | bs }}</span><span class="kpi-s">{{ t['n_COMUNICACIÓN INTERNA'] }} {{ 'factura' if t['n_COMUNICACIÓN INTERNA'] == 1 else 'facturas' }} · prevalidado por Ingresos</span></div>{% endif %}
-  <div class="kpi {{ 'kpi-ok' if t['Diferencia tarjeta (declarada - sistema)'] | abs < 0.005 else 'kpi-mal' }}"><span class="kpi-t">Tarjetas</span><span class="kpi-v">{{ t['Tarjeta declarada'] | bs }}</span><span class="kpi-s">declarado · sistema {{ t['Tarjeta según sistema'] | bs }}</span></div>
-  <div class="kpi kpi-total"><span class="kpi-t">Total del cierre</span><span class="kpi-v">{{ t['Total cierre'] | bs }}</span><span class="kpi-s">QR BANECO{% if t['n_COMUNICACIÓN INTERNA'] %} + C.I.{% endif %} + tarjetas declaradas</span></div>
+  <div class="kpi"><span class="kpi-t">QR respaldado por el banco</span><span class="kpi-v">{{ qr_conc | bs }}</span><span class="kpi-s">automático {{ t['QR conciliado automático (CONCILIADA)'] | bs }} + confirmado por usted {{ t['QR confirmado por cajero'] | bs }}</span></div>
+  <div class="kpi {{ 'kpi-ok' if t['Diferencia QR'] | abs < 0.005 else 'kpi-mal' }}"><span class="kpi-t">Falta respaldar</span><span class="kpi-v">{{ t['Diferencia QR'] | bs }}</span><span class="kpi-s">pagos sin conciliar</span></div>
+  {% if t['n_COMUNICACIÓN INTERNA'] %}<div class="kpi"><span class="kpi-t">Comunicaciones internas</span><span class="kpi-v">{{ t['C.I. según sistema'] | bs }}</span><span class="kpi-s">{{ t['n_COMUNICACIÓN INTERNA'] }} {{ 'factura' if t['n_COMUNICACIÓN INTERNA'] == 1 else 'facturas' }} · depósitos a otras cuentas, los revisa Ingresos</span></div>{% endif %}
+  <div class="kpi {{ 'kpi-ok' if t['Diferencia tarjeta (declarada - sistema)'] | abs < 0.005 else 'kpi-mal' }}"><span class="kpi-t">Tarjetas</span><span class="kpi-v">{{ t['Tarjeta declarada'] | bs }}</span><span class="kpi-s">declarado por usted · el sistema registra {{ t['Tarjeta según sistema'] | bs }}</span></div>
+  <div class="kpi kpi-total"><span class="kpi-t">Total del cierre</span><span class="kpi-v">{{ t['Total cierre'] | bs }}</span><span class="kpi-s">QR BANECO{% if t['n_COMUNICACIÓN INTERNA'] %} + comunicaciones internas{% endif %} + tarjetas declaradas</span></div>
 </section>
 
-<details class="seccion tarjeta-corregir"><summary>Corregir el total declarado con tarjetas <small>(hoy: Bs {{ t['Tarjeta declarada'] | bs }})</small></summary>
+<details class="seccion tarjeta-corregir" id="corregir-tarjeta"{% if panel.pend | selectattr('tipo', 'equalto', 'tarjetas') | list %} open{% endif %}><summary>Corregir el total declarado con tarjetas <small>(hoy: Bs {{ t['Tarjeta declarada'] | bs }})</small></summary>
   <form method="post" action="/borrador/{{ bid }}/tarjeta" class="form-tarjeta">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label for="tarjeta-nueva">Total cobrado con tarjetas (Bs)</label>
@@ -130,18 +183,19 @@
       {{ tabla_cabecera() }}
       <tbody>
       {% for f in conciliadas %}
-      <tr class="{{ 'fila-manual' if f.estado != 'CONCILIADA' }}">
+      <tr id="fact-{{ f.nf }}" tabindex="-1" class="{{ 'fila-manual' if f.estado != 'CONCILIADA' }}{{ ' fila-nueva' if f.nf in recientes }}">
         {{ celdas_base(f) }}
         <td data-l="Estado">
-          {% if f.estado == 'CONCILIADA' %}<span class="insignia ins-verde">CONCILIADA</span>
+          {% if f.estado == 'CONCILIADA' %}<span class="insignia ins-verde">{{ f.estado | txt_estado }}</span>
           {% elif f.estado == 'COMUNICACIÓN INTERNA' %}<span class="insignia ins-guinda">Comunicación interna — {{ f.ci.banco }} {{ f.ci.codigo }}</span>{% if f.desde_plantilla %} <small class="desde-pl">(desde plantilla)</small>{% endif %}{% if f.ci.fecha_deposito %}<br><small>Fecha del depósito: {{ f.ci.fecha_deposito }}</small>{% endif %}
           {% elif f.manual %}<span class="insignia ins-guinda">Respaldo manual</span>
-          {% else %}<span class="insignia ins-guinda">Confirmada por cajero</span>{% endif %}
+          {% else %}<span class="insignia ins-guinda">{{ 'CONFIRMADA POR CAJERO' | txt_estado }}</span>{% endif %}
+          {% if f.nf in recientes and flash.recien %}<span class="insignia ins-nueva">{{ flash.recien }}</span>{% endif %}
           {% if f.alerta_fmt %}<span class="alerta-fmt">⚠ <strong>FORMATO A REVISAR</strong>: {{ f.alerta_fmt.detalle }}</span>{% endif %}
           {% if f.alerta_fecha %}<span class="alerta-fmt">⚠ <strong>FECHA DEL DEPÓSITO</strong>: {{ f.alerta_fecha.detalle }}</span>{% endif %}
         </td>
-        <td data-l="Respaldo">
-          {% if f.estado == 'COMUNICACIÓN INTERNA' %}<span class="tenue-t">Depósito a otra cuenta, prevalidado por Ingresos (sin cruce bancario)</span>
+        <td data-l="Pago del banco">
+          {% if f.estado == 'COMUNICACIÓN INTERNA' %}<span class="tenue-t">Depósito a otra cuenta, prevalidado por Ingresos (sin cruce con el banco)</span>
           {% elif f.id %}<span class="mono">{{ f.id }}</span><br>{{ f.titular }}<br><small>{{ f.hora_banco | hora }}</small>{% else %}<span class="tenue">—</span>{% endif %}
         </td>
         <td data-l="Acción" class="acciones">
@@ -158,85 +212,85 @@
     <h3 class="panel-titulo">Observadas ({{ observadas | length }})</h3>
     {% if observadas %}
     {% if por_confirmar | length >= 2 %}
-    <div class="confirmar-todas"><button class="btn btn-sec" type="button" data-abrir="dlg-confirmar-todas">Confirmar todas las coincidencias dudosas ({{ por_confirmar | length }})</button>
-      <span class="ayuda">Solo para las facturas «POR CONFIRMAR»; las demás se resuelven una por una.</span></div>
+    <div class="confirmar-todas"><button class="btn btn-sec" type="button" data-abrir="dlg-confirmar-todas">Confirmar todas ({{ por_confirmar | length }})</button>
+      <span class="ayuda">Solo para las facturas que necesitan su confirmación, si ya revisó que todas corresponden. Las demás se resuelven una por una.</span></div>
     {% endif %}
-    <div class="tabla-wrap"><table class="tabla tabla-fact">
-      {{ tabla_cabecera() }}
-      <tbody>
-      {% for f in observadas %}
-      <tr>
-        {{ celdas_base(f) }}
-        <td data-l="Estado">
-          {% if f.estado == 'POR CONFIRMAR' %}<span class="insignia ins-ambar">POR CONFIRMAR</span>
-          {% elif f.estado == 'AMBIGUO' %}<span class="insignia ins-ambar">AMBIGUO</span>
-          {% else %}<span class="insignia ins-rojo">{{ f.estado }}</span>{% endif %}
-        </td>
-        <td data-l="Respaldo">
-          {% if f.id %}<span class="mono">{{ f.id }}</span><br>{{ f.titular }}<br><small>{{ f.hora_banco | hora }}</small>{% else %}<span class="tenue">—</span>{% endif %}
-        </td>
-        <td data-l="Acción" class="acciones">
-          {% if f.estado == 'POR CONFIRMAR' %}
-            <div class="comparar"><div><small>Titular del banco</small><br><strong>{{ f.titular }}</strong></div>
-            <div><small>Razón social / estudiante</small><br><strong>{{ f.cliente }}</strong><br>{{ f.estudiante }}</div></div>
-            {{ post_form('confirmar', f.nf, 'Sí, corresponde') }}
-            <button class="btn btn-sec btn-sm" type="button" data-abrir="dlg-desc-{{ f.nf }}">No corresponde</button>
-          {% else %}
-            {% if f.descartes %}<div class="descartado">
-              {% for d in f.descartes %}<div>Usted descartó el pago <span class="mono">{{ d.id }}</span> de {{ d.titular }} para esta factura.</div>{% endfor %}
-              {{ post_form('deshacer-descarte', f.nf, 'Deshacer descarte', 'btn-sec') }}</div>{% endif %}
-            {% set elegibles = f.candidatos | rejectattr('descartado') | list %}
-            <details class="desplegable"><summary>{{ 'Elegir movimiento del banco' if elegibles else 'Sin movimientos posibles' }}</summary>
-            {% if f.candidatos %}
-              <p class="ayuda">Movimientos del banco con el mismo monto y el mismo día, sin usar:</p>
-              <ul class="cands">{% for c in f.candidatos %}
-                <li><div><strong>{{ c.titular }}</strong><br><small>{{ c.hora | hora }} · ID <span class="mono">{{ c.id }}</span></small></div>
-                {% if c.descartado %}<span class="insignia ins-ambar">Descartado por usted</span>{% else %}{{ post_form('asignar', f.nf, 'Asignar', 'btn-prim', c.id) }}{% endif %}</li>{% endfor %}</ul>
-              {% if not elegibles %}<p class="ayuda">No hay otro movimiento posible. Registre un respaldo manual o reclasifique la factura.</p>{% endif %}
-            {% else %}<p class="ayuda">No hay ningún movimiento del banco con ese monto ese día. Averigüe qué pasó (pago no recibido, factura mal registrada, etc.) o registre un respaldo manual.</p>{% endif %}
-            </details>
-          {% endif %}
-          <details class="desplegable manual"><summary>Respaldo manual</summary>
-            <form method="post" action="/borrador/{{ bid }}/respaldo" class="form-manual">
-              <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="factura" value="{{ f.nf }}">
-              <label for="banco-{{ f.nf }}">Banco</label>
-              <select id="banco-{{ f.nf }}" name="banco" required>
-                <option value="">Seleccione…</option>
-                {% for b, etq in BANCOS_UI %}{% if not (b == BANCO_QR and f.estado == 'POR CONFIRMAR') %}<option value="{{ b }}">{{ etq }}</option>{% endif %}{% endfor %}
-              </select>
-              <label for="codigo-{{ f.nf }}">Código de asignación</label>
-              <input id="codigo-{{ f.nf }}" name="codigo" type="text" maxlength="40" required autocomplete="off">
-              <div class="campo-fecha-deposito">
-                <label for="fecha-{{ f.nf }}">Fecha del depósito <small>(opcional; recomendada para BANECO)</small></label>
-                <input id="fecha-{{ f.nf }}" name="fecha_deposito" type="text" inputmode="numeric" maxlength="10" placeholder="dd/mm/aaaa" autocomplete="off">
-              </div>
-              <p class="ayuda">Formato esperado: {% for b in BANCOS %}<br>· {{ REGLAS[b] }}{% endfor %}<br>Si no cumple, se registra igual y se genera una alerta de revisión para Ingresos.</p>
-              <p class="ayuda"><strong>QR BANECO</strong>: pago del día; su ID de transacción está en el reporte QR cargado (mismo monto y fecha).<br>
-                <strong>BANECO</strong>: depósito hecho a BANECO en una fecha anterior, que <em>no</em> está en el reporte QR; pasa a <em>Comunicación interna</em>.<br>
-                Otro banco: también pasa a <em>Comunicación interna</em> (depósito a otra cuenta, prevalidado por Ingresos).</p>
-              <button class="btn btn-prim btn-sm" type="submit">Registrar respaldo</button>
-            </form>
-          </details>
-        </td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
+    <div class="obs-lista">
+    {% for f in observadas %}
+    {% set marca = 'ins-ambar' if f.estado in ('POR CONFIRMAR', 'AMBIGUO') else 'ins-rojo' %}
+    <article class="obs{{ ' fila-nueva' if f.nf in recientes }}" id="fact-{{ f.nf }}" tabindex="-1" aria-labelledby="fh-{{ f.nf }}">
+      <div class="obs-cab">
+        <div class="obs-id"><strong id="fh-{{ f.nf }}">Factura {{ f.nf }}</strong><small>{{ f.hora | hora }}</small></div>
+        <div class="obs-quien">{{ f.cliente }}<br><small>Estudiante: {{ f.estudiante }}</small></div>
+        <div class="obs-monto">Bs {{ f.monto | bs }}</div>
+        <div class="obs-est"><span class="insignia {{ marca }}">{{ f.estado | txt_estado }}</span>{% if f.nf in recientes and flash.recien %} <span class="insignia ins-nueva">{{ flash.recien }}</span>{% endif %}</div>
+      </div>
+      <div class="obs-cuerpo">
+      {% if f.estado == 'POR CONFIRMAR' %}
+        <p class="obs-pregunta">¿El pago de <strong>{{ f.titular }}</strong> corresponde a esta factura?</p>
+        <p class="obs-porque">Se lo preguntamos porque {{ f.motivo }}.</p>
+        <div class="comparar">
+          <div><small>Pago en el banco</small><br><strong>{{ f.titular }}</strong><br><small>número de transacción <span class="mono">{{ f.id }}</span> · {{ f.hora_banco | hora }}</small></div>
+          <div><small>Factura a nombre de</small><br><strong>{{ f.cliente }}</strong><br><small>Estudiante: {{ f.estudiante }}</small></div>
+        </div>
+        <div class="obs-botones">
+          <div class="obs-op">{{ post_form('confirmar', f.nf, 'Sí, corresponde', 'btn-prim', '', 'btn-grande') }}<p class="obs-ayuda">Sí: la factura queda conciliada con este pago.</p></div>
+          <div class="obs-op"><button class="btn btn-sec btn-grande" type="button" data-abrir="dlg-desc-{{ f.nf }}">No corresponde</button><p class="obs-ayuda">No: se descarta este pago y podrá elegir otro o registrarlo de otra forma.</p></div>
+        </div>
+        <details class="desplegable manual"><summary>Otra opción: el cliente depositó a otro banco</summary>{{ respaldo_manual(f) }}</details>
+      {% else %}
+        {% if f.descartes %}<div class="descartado">
+          {% for d in f.descartes %}<div>Usted descartó el pago <span class="mono">{{ d.id }}</span> de {{ d.titular }} para esta factura.</div>{% endfor %}
+          {{ post_form('deshacer-descarte', f.nf, 'Deshacer descarte', 'btn-sec') }}</div>{% endif %}
+        {% set elegibles = f.candidatos | rejectattr('descartado') | list %}
+        {% if f.estado == 'AMBIGUO' %}
+        <p class="obs-pregunta">Hay {{ elegibles | length }} pagos iguales posibles; elija el que corresponde.</p>
+        {{ lista_candidatos(f, elegibles) }}
+        <p class="obs-que"><strong>¿Ninguno corresponde?</strong></p>
+        {% else %}
+        <p class="obs-pregunta">El banco no tiene ningún pago de Bs {{ f.monto | bs }} que se pueda asignar a esta factura.</p>
+        <p class="obs-que"><strong>¿Qué pasó?</strong></p>
+        {% endif %}
+        <div class="opciones" role="group" aria-label="¿Qué pasó con la factura {{ f.nf }}?">
+          {% if f.estado != 'AMBIGUO' %}<button type="button" class="btn btn-sec btn-grande opcion-btn" data-opcion="op-{{ f.nf }}-a" aria-controls="op-{{ f.nf }}-a" aria-expanded="false">Pagó otra persona o con otro nombre</button>{% endif %}
+          <button type="button" class="btn btn-sec btn-grande opcion-btn" data-opcion="op-{{ f.nf }}-b" aria-controls="op-{{ f.nf }}-b" aria-expanded="false">Depositó a otro banco o en otra fecha</button>
+          <button type="button" class="btn btn-sec btn-grande opcion-btn" data-opcion="op-{{ f.nf }}-c" aria-controls="op-{{ f.nf }}-c" aria-expanded="false">Aún no pagó o la factura está mal</button>
+        </div>
+        {% if f.estado != 'AMBIGUO' %}
+        <div class="opcion-cuerpo" id="op-{{ f.nf }}-a">{{ lista_candidatos(f, elegibles) }}</div>
+        {% endif %}
+        <div class="opcion-cuerpo" id="op-{{ f.nf }}-b"><h5 class="op-titulo">Respaldo manual</h5>{{ respaldo_manual(f) }}</div>
+        <div class="opcion-cuerpo" id="op-{{ f.nf }}-c"><p class="aviso aviso-ambar op-aviso">No puede presentar este cierre con esta factura. Avise a Ingresos o corrija la factura en el sistema de facturación y vuelva a cargar los archivos.</p>
+          {% if origen %}<a class="btn btn-sec btn-sm" href="#reemplazar-archivos" data-abrir-reemplazo>Reemplazar archivos</a>{% else %}<a class="btn btn-sec btn-sm" href="/nuevo">Volver a cargar archivos</a>{% endif %}</div>
+      {% endif %}
+      </div>
+    </article>
+    {% endfor %}
+    </div>
     {% else %}<p class="ayuda vacio-panel">No hay facturas observadas: todas están conciliadas.</p>{% endif %}
   </div>
 </section>
 
+<details class="seccion" id="decisiones"><summary>Lo que usted decidió en este cierre <span class="cuenta">{{ decisiones | length }}</span></summary>
+  {% if decisiones %}
+  <ul class="decisiones">
+    {% for d in decisiones %}<li><span>{{ d.texto }}</span>{{ post_form(d.deshacer, d.nf, 'Deshacer descarte' if d.deshacer == 'deshacer-descarte' else 'Deshacer', 'btn-sec') }}</li>{% endfor %}
+  </ul>
+  <p class="ayuda">Al deshacer, la factura vuelve a la pestaña Observadas.</p>
+  {% else %}<p class="ayuda">Todavía no ha tomado ninguna decisión en este cierre. Aquí aparecerán las confirmaciones, los pagos elegidos y las comunicaciones internas que registre, cada una con su botón «Deshacer».</p>{% endif %}
+</details>
+
 <details class="seccion"><summary>Depósitos de otros cajeros <span class="cuenta">{{ ajenos | length }}</span> <small>(solo informativo)</small></summary>
-  {% if ajenos %}<div class="tabla-wrap"><table class="tabla"><thead><tr><th>ID TRANSACCION</th><th>Titular</th><th>Fecha / hora</th><th class="num">Monto (Bs)</th></tr></thead><tbody>
+  {% if ajenos %}<div class="tabla-wrap"><table class="tabla"><thead><tr><th>Nº de transacción</th><th>Titular</th><th>Fecha / hora</th><th class="num">Monto (Bs)</th></tr></thead><tbody>
   {% for m in ajenos %}<tr><td class="mono">{{ m['ID TRANSACCION'] }}</td><td>{{ m['TITULAR ORIGEN'] }}</td><td>{{ m['FECHA / HORA'] | fecha_hora }}</td><td class="num">{{ m['MONTO'] | bs }}</td></tr>{% endfor %}
   </tbody></table></div>{% else %}<p class="ayuda">No hay depósitos de otros cajeros en el reporte.</p>{% endif %}
 </details>
 <details class="seccion"><summary>Facturas anuladas <span class="cuenta">{{ anuladas | length }}</span></summary>
   {% if anuladas %}<div class="tabla-wrap"><table class="tabla"><thead><tr><th>N° factura</th><th>Cliente</th><th class="num">Monto (Bs)</th><th>Estado</th></tr></thead><tbody>
-  {% for a in anuladas %}<tr><td>{{ a['Número Factura'] }}</td><td>{{ a['Razon Social'] }}</td><td class="num">{{ a['Monto'] | bs }}</td><td>{{ a['estado_conciliacion'] }}</td></tr>{% endfor %}
+  {% for a in anuladas %}<tr><td>{{ a['Número Factura'] }}</td><td>{{ a['Razon Social'] }}</td><td class="num">{{ a['Monto'] | bs }}</td><td>Anulada</td></tr>{% endfor %}
   </tbody></table></div>{% else %}<p class="ayuda">No hay facturas anuladas.</p>{% endif %}
 </details>
-<details class="seccion"><summary>Tarjetas <span class="cuenta">{{ tarjetas | length }}</span> <small>(facturas TARJETA del sistema: Bs {{ t['Tarjeta según sistema'] | bs }})</small></summary>
+<details class="seccion"><summary>Tarjetas <span class="cuenta">{{ tarjetas | length }}</span> <small>(facturas con tarjeta en el sistema: Bs {{ t['Tarjeta según sistema'] | bs }})</small></summary>
   {% if tarjetas %}<div class="tabla-wrap"><table class="tabla"><thead><tr><th>N° factura</th><th>Cliente</th><th class="num">Monto (Bs)</th></tr></thead><tbody>
   {% for a in tarjetas %}<tr><td>{{ a['Número Factura'] }}</td><td>{{ a['Razon Social'] }}</td><td class="num">{{ a['Monto'] | bs }}</td></tr>{% endfor %}
   </tbody></table></div>{% else %}<p class="ayuda">No hay facturas con tarjeta.</p>{% endif %}
@@ -248,14 +302,16 @@
 </details>
 {% endif %}
 
-<section class="tarjeta presentar">
-  <h2>Presentar el cierre</h2>
+<section class="tarjeta presentar" id="presentar" aria-labelledby="presentar-t">
+  <h2 id="presentar-t">Presentar el cierre</h2>
   {% if ev.presentable %}
+    <p class="presentar-ok"><span aria-hidden="true">✔</span> <strong>Todo listo.</strong> Todo cuadra: puede presentar su cierre.</p>
     <p>Al presentar se genera su comprobante en PDF para imprimir o guardar. El cierre no podrá modificarse mientras esté pendiente de revisión; si Ingresos lo rechaza, podrá corregirlo y reenviarlo.</p>
-    <button class="btn btn-prim" type="button" data-abrir="dlg-presentar">Presentar cierre</button>
+    <button class="btn btn-prim btn-grande" type="button" data-abrir="dlg-presentar">Presentar cierre</button>
   {% else %}
+    <p class="presentar-no"><span aria-hidden="true">⚠</span> <strong>Todavía no puede presentar el cierre.</strong> {{ frase_falta }}</p>
+    <p><a href="#que-falta" data-ir-panel>{% if panel.n %}Ver {{ 'la factura pendiente' if panel.n == 1 else 'las ' ~ panel.n ~ ' facturas pendientes' }}{% else %}Ver qué falta{% endif %}</a></p>
     <button class="btn btn-prim" type="button" disabled aria-disabled="true">Presentar cierre</button>
-    <ul class="razones">{% for r in ev.razones %}<li>{{ r }}</li>{% endfor %}</ul>
   {% endif %}
 </section>
 
@@ -263,7 +319,7 @@
 <dialog id="dlg-confirmar-todas">
   <form method="post" action="/borrador/{{ bid }}/confirmar-todas">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <h2>Confirmar {{ por_confirmar | length }} coincidencias dudosas</h2>
+    <h2>Confirmar {{ por_confirmar | length }} pagos que necesitan su confirmación</h2>
     <p>Para cada factura, compare el cliente con el titular de la cuenta del banco. Al aceptar, confirma que <strong>todas</strong> corresponden.</p>
     <p class="ayuda">Si alguna no corresponde, cierre este aviso y use «No corresponde» en esa factura.</p>
     <div class="tabla-wrap"><table class="tabla">
@@ -280,7 +336,7 @@
   <form method="post" action="/borrador/{{ bid }}/descartar">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="factura" value="{{ f.nf }}">
     <h2>El pago no corresponde</h2>
-    <p>El pago <strong class="mono">{{ f.id }}</strong> de <strong>{{ f.titular }}</strong> no corresponde a la factura <strong>{{ f.nf }}</strong>. Podrá elegir otro pago o reclasificarla.</p>
+    <p>El pago <strong class="mono">{{ f.id }}</strong> de <strong>{{ f.titular }}</strong> no corresponde a la factura <strong>{{ f.nf }}</strong>. Podrá elegir otro pago del banco o registrarla de otra forma.</p>
     <div class="botones"><button type="button" class="btn btn-sec" data-cerrar>Cancelar</button><button type="submit" class="btn btn-prim" data-espera="Descartando…">Sí, no corresponde</button></div>
   </form>
 </dialog>

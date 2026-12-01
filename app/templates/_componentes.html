@@ -1,0 +1,25 @@
+{# Indicador de pasos: 1 Subir archivos · 2 Revisar · 3 Presentar. `actual` = paso en curso; `completo` = todos hechos (tras presentar). #}
+{% macro pasos(actual, completo=false) %}
+<nav class="pasos-nav" aria-label="Pasos del cierre">
+  <ol class="pasos">
+    {% for n, t in [(1, 'Subir archivos'), (2, 'Revisar'), (3, 'Presentar')] %}
+    {% set hecho = completo or n < actual %}
+    <li class="paso{{ ' paso-hecho' if hecho else (' paso-actual' if n == actual else '') }}"{% if n == actual and not completo %} aria-current="step"{% endif %}>
+      <span class="paso-n" aria-hidden="true">{{ '✓' if hecho else n }}</span><span class="paso-t">{{ t }}</span>{% if hecho %}<span class="sr-only"> (hecho)</span>{% elif n == actual %}<span class="sr-only"> (paso actual)</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+</nav>
+{% endmacro %}
+
+{# Guia breve y plegable: abierta por defecto; app.js recuerda en localStorage si ya la vio. #}
+{% macro guia() %}
+<details class="guia" id="guia-como" open>
+  <summary>¿Cómo funciona?</summary>
+  <ol class="guia-pasos">
+    <li><strong>Suba sus archivos.</strong> El sistema los compara por usted.</li>
+    <li><strong>Resuelva lo que le falte.</strong> La página le dice cuáles facturas y qué hacer.</li>
+    <li><strong>Cuando todo cuadre, presente</strong> y descargue su comprobante.</li>
+  </ol>
+</details>
+{% endmacro %}

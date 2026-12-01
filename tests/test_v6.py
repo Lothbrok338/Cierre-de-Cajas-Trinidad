@@ -74,9 +74,9 @@ def test_texto_de_presentar_en_zona_y_dialogo(app, sint):
 # ---------- 3) confirmar todas ----------
 def test_boton_solo_con_dos_o_mas_por_confirmar(app, sint, sint_dudosas):
     c, bid = borrador_nuevo(app, sint)                                # una sola POR CONFIRMAR
-    assert 'Confirmar todas las coincidencias dudosas' not in pag(c, bid).text
+    assert 'Confirmar todas (' not in pag(c, bid).text
     c, bid = borrador_nuevo(app, sint_dudosas, 'beto'); html = pag(c, bid).text
-    assert 'Confirmar todas las coincidencias dudosas (3)' in html
+    assert 'Confirmar todas (3)' in html
     dlg = re.search(r'<dialog id="dlg-confirmar-todas">.*?</dialog>', html, re.S).group(0)
     for esperado in ('40002', 'EMPRESA ALFA SRL', 'SOTO VEGA ANDREA', '700.00', '40003', 'LUNA SOTO MARIA', '40004', 'PAZ RIOS SILVIA'):
         assert esperado in dlg, esperado
@@ -91,17 +91,17 @@ def test_confirmar_todas_confirma_audita_y_no_toca_otras(app, sint_dudosas):
     assert r.status_code == 303 and r.headers['location'] == f'/borrador/{bid}'
     est = leer_estado(app, bid)
     assert set(est['confirmaciones']) == pend and est['elecciones'] == {} and est['reclasificaciones'] == {} and est['respaldos_manuales'] == []
-    assert 'Se confirmaron 3 coincidencias dudosas.' in flash_de(c, bid)
+    fl = flash_de(c, bid); assert 'Confirmó 3 facturas (40002, 40003, 40004).' in fl and 'Pasaron a la pestaña Conciliadas.' in fl
     con = db(app)
     aud = con.execute("select detalle_json from auditoria where accion='confirmar_coincidencia'").fetchall()
     assert len(aud) == 3 and {json.loads(a[0])['factura'] for a in aud} == pend and all(json.loads(a[0])['lote'] for a in aud)
     assert con.execute("select count(*) from auditoria where accion='confirmar_todas'").fetchone()[0] == 1
     html = pag(c, bid).text
-    assert 'Confirmar todas las coincidencias dudosas' not in html
+    assert 'Confirmar todas (' not in html
     assert 'Observadas (1)' in html and 'Conciliadas (4)' in html           # solo queda la SIN RESPALDO (40005)
     # repetir el envío no vuelve a confirmar nada
     r = post(c, f'/borrador/{bid}/confirmar-todas', f'/borrador/{bid}', facturas=['40002'])
-    assert 'No hay coincidencias dudosas' in flash_de(c, bid) and set(leer_estado(app, bid)['confirmaciones']) == pend
+    assert 'Ya no hay pagos por confirmar' in flash_de(c, bid) and set(leer_estado(app, bid)['confirmaciones']) == pend
     assert con.execute("select count(*) from auditoria where accion='confirmar_coincidencia'").fetchone()[0] == 3
 
 

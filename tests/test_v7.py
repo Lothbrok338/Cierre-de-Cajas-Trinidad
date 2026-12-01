@@ -85,10 +85,10 @@ def test_descartar_reglas_y_estado(app, caso):
     c, bid = borrador_nuevo(app, caso, tarjeta='0')
     html = pag(c, bid).text
     assert html.count('No corresponde</button>') == 3 and html.count('Sí, corresponde') == 3
-    assert 'El pago <strong class="mono">800000003</strong> de <strong>LUNA SOTO MARIA</strong> no corresponde a la factura <strong>40003</strong>. Podrá elegir otro pago o reclasificarla.' in html
+    assert 'El pago <strong class="mono">800000003</strong> de <strong>LUNA SOTO MARIA</strong> no corresponde a la factura <strong>40003</strong>. Podrá elegir otro pago del banco o registrarla de otra forma.' in html
     assert 'Si alguna no corresponde, cierre este aviso y use «No corresponde» en esa factura.' in html
     # factura conciliada FUERTE: error, sin cambios
-    descartar(c, bid, '40001'); assert 'no tiene una coincidencia dudosa' in flash_de(c, bid) and leer_estado(app, bid)['rechazos'] == {}
+    descartar(c, bid, '40001'); assert 'no tiene un pago por confirmar' in flash_de(c, bid) and leer_estado(app, bid)['rechazos'] == {}
     assert descartar(c, bid, 'NOEXISTE').status_code == 303 and 'No se encontró la factura' in flash_de(c, bid)
     # confirmada: primero deshacer
     post(c, f'/borrador/{bid}/confirmar', f'/borrador/{bid}', factura='40002')
@@ -114,7 +114,7 @@ def test_caso_del_usuario_cuadra_y_se_presenta(app, caso):
     assert est['40004'] == 'SIN RESPALDO'
     # el descartado figura en el desplegable, marcado, sin botón de asignar
     html = pag(c, bid).text
-    assert html.count('Descartado por usted') == 2 and 'Sin movimientos posibles' in html and 'Elegir movimiento del banco' in html
+    assert html.count('Descartado por usted') == 2 and 'No hay pagos del banco del mismo monto sin usar' in html and 'Elegir movimiento del banco' in html
     cands = servicio.candidatos(res, '40003'); assert [(x['id'], x['descartado']) for x in cands] == [('800000003', True)]
     # 40003: reclasificar a comunicación interna; 40004: asignar otro movimiento (800000014) por elección manual
     assert sorted((x['id'], x['descartado']) for x in servicio.candidatos(res, '40004')) == [('800000004', True), ('800000014', False)]
@@ -128,7 +128,7 @@ def test_caso_del_usuario_cuadra_y_se_presenta(app, caso):
     respaldo(c, bid, '40003', 'BNB', 'P12345')
     est = leer_estado(app, bid); assert est['rechazos'] == {'40003': ['800000003'], '40004': ['800000004']}
     html = pag(c, bid).text
-    assert '<strong>CUADRA</strong>' in html
+    assert 'data-estado="CUADRA"' in html and 'Todo cuadra: ya puede presentar su cierre' in html
     r = presentar(c, bid); assert r.status_code == 303 and r.headers['location'].startswith('/cierres/'), flash_de(c, bid)
     cid = int(r.headers['location'].rsplit('/', 1)[1])
     # el movimiento descartado 800000003 queda libre (ajeno) y 800000004 también
@@ -172,7 +172,7 @@ def test_confirmar_todas_con_restantes_y_frase(app, caso):
     c, bid = borrador_nuevo(app, caso, tarjeta='0')
     descartar(c, bid, '40003')
     html = pag(c, bid).text
-    assert 'Confirmar todas las coincidencias dudosas (2)' in html
+    assert 'Confirmar todas (2)' in html
     post(c, f'/borrador/{bid}/confirmar-todas', f'/borrador/{bid}', facturas=['40002', '40003', '40004'])
     est = leer_estado(app, bid); assert set(est['confirmaciones']) == {'40002', '40004'}
     assert '40003' not in est['confirmaciones'] and est['rechazos'] == {'40003': ['800000003']}

@@ -12,9 +12,9 @@ def bid_de(r): return r.headers['location'].rsplit('/', 1)[1]
 def db(app): return sqlite3.connect(os.path.join(app.state.almacen.dir, 'cierres.db'))
 def pag(c, bid): return c.get(f'/borrador/{bid}')
 def estado_txt(html):
-    for k in ('PENDIENTE DE CONFIRMACIÓN', 'NO CUADRA', 'CUADRA'):
-        if re.search(rf'<strong>{k}</strong>', html): return k
-    return None
+    """Estado interno del cierre (CUADRA / PENDIENTE DE CONFIRMACIÓN / NO CUADRA) que el panel «¿Qué falta?» lleva en data-estado (en pantalla va en lenguaje simple)."""
+    m = re.search(r'id="que-falta"[^>]*data-estado="([^"]+)"', html)
+    return m.group(1) if m else None
 def presentar(c, bid, **kw): return post(c, f'/borrador/{bid}/presentar', f'/borrador/{bid}', declaro='1', **kw)
 
 
@@ -133,7 +133,7 @@ def test_presentar_bloqueado_si_no_cuadra(app, sint):
     bid = bid_de(subir(c, sint['a1'], sint['a2_sin']))
     post(c, f'/borrador/{bid}/confirmar', f'/borrador/{bid}', factura='30003')
     html = pag(c, bid).text
-    assert estado_txt(html) == 'NO CUADRA' and 'no puede presentar' in html and 'Revise las facturas sin respaldo' in html
+    assert estado_txt(html) == 'NO CUADRA' and 'no puede presentar' in html and 'Falta 1 factura por resolver (Bs 300.00)' in html
     assert 'data-abrir="dlg-presentar"' not in html and 'disabled' in html and 'Asignar' not in html   # no hay candidatos
     r = presentar(c, bid); assert r.status_code == 303 and r.headers['location'] == f'/borrador/{bid}'
     assert 'no se puede presentar' in pag(c, bid).text.lower() or 'No se puede presentar' in pag(c, bid).text
@@ -145,7 +145,7 @@ def test_presentar_bloqueado_si_tarjeta_difiere(app, sint):
     bid = bid_de(subir(c, sint['a1'], sint['a2'], tarjeta='150'))
     post(c, f'/borrador/{bid}/confirmar', f'/borrador/{bid}', factura='30003')
     html = pag(c, bid).text
-    assert 'data-abrir="dlg-presentar"' not in html and 'Las tarjetas no cuadran' in html and 'declaró Bs 150.00' in html
+    assert 'data-abrir="dlg-presentar"' not in html and 'El total de tarjetas declarado (Bs 150.00) no coincide con el del sistema (Bs 200.00)' in html
     presentar(c, bid)
     assert db(app).execute('select count(*) from cierres').fetchone()[0] == 0
 
@@ -165,7 +165,7 @@ def test_deshacer_y_asignar(app, sint, tmp_path):
     post(c, f'/borrador/{bid}/asignar', f'/borrador/{bid}', factura='30002', id_transaccion='700000009')
     post(c, f'/borrador/{bid}/confirmar', f'/borrador/{bid}', factura='30003')
     html = pag(c, bid).text
-    assert estado_txt(html) == 'CUADRA' and 'Deshacer' in html and 'Confirmada por cajero' in html
+    assert estado_txt(html) == 'CUADRA' and 'Deshacer' in html and 'Confirmada por usted' in html
     post(c, f'/borrador/{bid}/deshacer', f'/borrador/{bid}', factura='30002')
     assert estado_txt(pag(c, bid).text) == 'NO CUADRA'
     est = json.load(open(os.path.join(app.state.almacen.dir, 'borradores', bid, 'estado.json')))

@@ -98,12 +98,12 @@ def test_pestanas_y_conteos(app, sint):
     assert 'Conciliadas (2)' in html and 'Observadas (1)' in html and 'data-tab-inicial="observadas"' in html
     assert re.search(r'id="tab-observadas"[^>]*aria-selected="true"', html) and 'aria-controls="panel-observadas"' in html
     assert 'aria-labelledby="tab-conciliadas"' in html
-    assert 'Respaldo manual' in html and 'name="banco"' in html and html.count('<option value="') >= 5
+    assert 'el cliente depositó a otro banco' in html and 'name="banco"' in html and html.count('<option value="') >= 5
     for b in catalogo.LISTA_BANCOS[1:]: assert f'<option value="{b}">' in html
     post(c, f'/borrador/{bid}/confirmar', f'/borrador/{bid}', factura='30003')
     html = pag(c, bid).text
     assert 'Conciliadas (3)' in html and 'Observadas (0)' in html and 'data-tab-inicial="conciliadas"' in html
-    assert 'Confirmada por cajero' in html and 'Deshacer' in html
+    assert 'Confirmada por usted' in html and 'Deshacer' in html
     # deshacer desde Conciliadas devuelve la factura a Observadas
     post(c, f'/borrador/{bid}/deshacer', f'/borrador/{bid}', factura='30003')
     html = pag(c, bid).text
@@ -259,7 +259,7 @@ def test_corregir_tarjeta_en_borrador(app, sint):
     c, bid = borrador_nuevo(app, sint, tarjeta='150')
     respaldo(c, bid, '30003', 'BNB', 'DEP-1')
     html = pag(c, bid).text
-    assert estado_txt(html) == 'NO CUADRA' and 'Las tarjetas no cuadran' in html and 'Corregir el total declarado con tarjetas' in html
+    assert estado_txt(html) == 'NO CUADRA' and 'El total de tarjetas declarado (Bs 150.00) no coincide con el del sistema (Bs 200.00)' in html and 'Corregir el total declarado con tarjetas' in html
     post(c, f'/borrador/{bid}/tarjeta', f'/borrador/{bid}', tarjeta='abc'); assert leer_estado(app, bid)['tarjeta'] == 150
     post(c, f'/borrador/{bid}/tarjeta', f'/borrador/{bid}', tarjeta='200'); assert leer_estado(app, bid)['tarjeta'] == 200
     assert estado_txt(pag(c, bid).text) == 'CUADRA'

@@ -1,6 +1,8 @@
 {% extends 'base.html' %}
+{% from '_componentes.html' import pasos %}
 {% block titulo %}{{ c.correlativo }}{% endblock %}
 {% block contenido %}
+{% if recien %}{{ pasos(3, true) }}{% endif %}
 <div class="encabezado">
   <h1>Cierre {{ c.correlativo }} <small>v{{ c.version }}</small></h1>
   <span class="insignia {{ c.estado_revision | clase_estado }}">{{ c.estado_revision }}</span>

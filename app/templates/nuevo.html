@@ -1,9 +1,12 @@
 {% extends 'base.html' %}
+{% from '_componentes.html' import pasos, guia %}
 {% block titulo %}Nuevo cierre{% endblock %}
 {% block contenido %}
+{{ pasos(1) }}
 <h1>Nuevo cierre</h1>
 <p class="ayuda">Suba los dos reportes del día e indique el total cobrado con tarjetas. El sistema los comparará y le mostrará el resultado antes de presentar.</p>
-{% if error %}<div class="aviso aviso-error" role="alert">{{ error }}</div>{% endif %}
+{% if error %}<div class="aviso aviso-error" role="alert"><span class="flash-ico" aria-hidden="true">⚠</span><span class="flash-msg">{{ error }}</span></div>{% endif %}
+{{ guia() }}
 <form class="tarjeta formulario" method="post" action="/nuevo" enctype="multipart/form-data" id="form-nuevo">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <div class="campo">

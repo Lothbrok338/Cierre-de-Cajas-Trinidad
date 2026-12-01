@@ -44,6 +44,7 @@ def create_app():
         return r['nombre'] if r is not None and r['nombre'] else login
     T.env.filters['nombre_completo'] = nombre_completo
     T.env.filters['nombre_archivo'] = lambda n: re.sub(r'^[0-9a-f]{8}-', '', str(n or ''))   # solo en pantalla: quita el prefijo hexadecimal de origen
+    T.env.filters['txt_estado'] = servicio.txt_estado
     T.env.filters['clase_estado'] = lambda e: {'PENDIENTE DE REVISIÓN': 'ins-ambar', 'CONFORME': 'ins-verde', 'RECHAZADO': 'ins-rojo'}.get(e, 'ins-gris')
     alm: Almacen = app.state.almacen
 
@@ -55,7 +56,10 @@ def create_app():
         if 'csrf' not in request.session: request.session['csrf'] = secrets.token_urlsafe(24)
         return request.session['csrf']
 
-    def flash(request, msg, tipo='info'): request.session['flash'] = {'msg': msg, 'tipo': tipo}
+    def flash(request, msg, tipo='info', **extra):
+        """Aviso para la siguiente pagina (sobrevive a la redireccion). `extra` (solo borrador): bid, nfs (facturas que se movieron),
+        recien (insignia para esa fila) y deshacer ({'accion': 'deshacer' | 'deshacer-descarte', 'factura': nf})."""
+        request.session['flash'] = {'msg': msg, 'tipo': tipo, **{k: v for k, v in extra.items() if v}}
 
     def usuario(request):
         """Usuario de la sesion, revalidado contra la base: un usuario desactivado o con otro rol lo nota de inmediato."""
@@ -179,8 +183,8 @@ def create_app():
         alm.auditar(u['usuario'], 'plantilla_aplicada', {'borrador': bid, 'archivo': nombre, 'sha256': servicio.sha256(os.path.join(d, servicio.ARCH_PLANTILLA)),
                                                          'leidas': resumen['leidas'], 'aplicadas': resumen['aplicadas'], 'con_problemas': resumen['con_problemas']})
         n, a, p = resumen['leidas'], resumen['aplicadas'], resumen['con_problemas']
-        flash(request, f"Plantilla leída: {n} {'fila' if n == 1 else 'filas'} · {a} {'aplicada' if a == 1 else 'aplicadas'} · {p} con {'problema' if p == 1 else 'problemas'}."
-                       + (' Revise el cuadro «Filas de la plantilla con problemas».' if p else '') + (' ' + extra if extra else ''), 'ambar' if p else 'ok')
+        aviso(request, bid, est, u, f"Plantilla leída: {n} {'fila' if n == 1 else 'filas'} · {a} {'aplicada' if a == 1 else 'aplicadas'} · {p} con {'problema' if p == 1 else 'problemas'}."
+                       + (' Revise el cuadro «Filas de la plantilla con problemas».' if p else '') + (' ' + extra if extra else ''), tipo='ambar' if p else 'ok')
 
     @app.post('/nuevo')
     async def nuevo_post(request: Request, movimiento: UploadFile = File(None), banco: UploadFile = File(None),
@@ -199,7 +203,7 @@ def create_app():
                     p3, n3 = await guardar_subida(plantilla, tmp, 'Plantilla de comunicaciones internas', ('xlsx',)); servicio.validar_plantilla(p3)
                 from . import motor
                 try: r = motor.conciliar(p1, p2, tj)
-                except Exception: raise ErrorUsuario('No se pudo conciliar: ' + servicio.MSG_A1)
+                except Exception: raise ErrorUsuario('No se pudo comparar los archivos: ' + servicio.MSG_A1)
                 if r['totales']['fecha_cierre'] is None: raise ErrorUsuario('El movimiento del cajero no tiene facturas válidas.')
                 fc = str(r['totales']['fecha_cierre']); bloqueo = servicio.regla_vigente(alm.vigente(fc, u['usuario']), None, fc)
                 if bloqueo: raise ErrorUsuario(bloqueo)
@@ -218,19 +222,37 @@ def create_app():
             raise StarletteHTTPException(404, 'No se encontró el borrador.')
         return u, est
 
-    def vista(bid, est, usr):
-        res = alm.conciliar(bid, est); ev = servicio.evaluar(res); t = res['totales']; fc = t['fecha_cierre']
+    def completo(res, est, usr):
+        """Evaluacion del borrador con los bloqueos que dependen del usuario (numeros ya usados, cierre vigente) y su panel «¿Qué falta?»."""
+        ev = servicio.evaluar(res); fc = res['totales']['fecha_cierre']
+        def bloquear(texto): ev['presentable'] = False; ev['nivel'] = 'rojo'; ev['razones'].append(texto); ev['otros'].append(texto)
         if fc:
             conf = alm.conflictos_para(res, usr['usuario'])
             if conf:
-                c = conf[0]; ev['presentable'] = False; ev['nivel'] = 'rojo'
-                ev['razones'].append(f"La factura {c['factura']}: " + servicio.msg_qr_usado(c['id_transaccion'], c))
+                c = conf[0]; bloquear(f"La factura {c['factura']}: " + servicio.msg_qr_usado(c['id_transaccion'], c))
             for c in alm.conflictos_ci_para(res, usr['usuario']):
-                ev['presentable'] = False; ev['nivel'] = 'rojo'
-                ev['razones'].append(f"La comunicación interna de la factura {c['factura']} ({c['banco']} {c['codigo']}): "
-                                     + servicio.msg_ci_usada(c['banco'], catalogo.normalizar_codigo(c['codigo']), c))
+                bloquear(f"La comunicación interna de la factura {c['factura']} ({c['banco']} {c['codigo']}): "
+                         + servicio.msg_ci_usada(c['banco'], catalogo.normalizar_codigo(c['codigo']), c))
             bloqueo = servicio.regla_vigente(alm.vigente(str(fc), usr['usuario']), est.get('origen'), str(fc))
-            if bloqueo: ev['presentable'] = False; ev['nivel'] = 'rojo'; ev['razones'].append(bloqueo)
+            if bloqueo: bloquear(bloqueo)
+        return ev, servicio.armar_panel(res, ev)
+
+    def donde(res, nf, volvio=False):
+        """Frase de destino de una factura tras una accion: en que pestana quedo."""
+        f = res['facturas']; r = f[f['Número Factura'] == nf]
+        if len(r) and r.iloc[0]['estado_conciliacion'] in servicio.OBSERVADAS:
+            return 'Volvió a la pestaña Observadas.' if volvio else 'Sigue en la pestaña Observadas.'
+        return 'Pasó a la pestaña Conciliadas.'
+
+    def aviso(request, bid, est, usr, texto, res=None, destino='', tipo='ok', nfs=None, recien='', deshacer=None):
+        """Aviso de despues de una accion: que paso, donde quedo la factura y cuanto falta (o que ya no falta nada); con «Deshacer» si hay ruta."""
+        res = res if res is not None else alm.conciliar(bid, est)
+        _, panel = completo(res, est, usr)
+        flash(request, ' '.join(x for x in (texto, destino, servicio.frase_falta(panel)) if x), tipo, bid=bid, nfs=nfs, recien=recien, deshacer=deshacer)
+
+    def vista(bid, est, usr):
+        res = alm.conciliar(bid, est); t = res['totales']
+        ev, panel = completo(res, est, usr)
         f = res['facturas']; b = res['banco']; qr = f[f['Tipo (motor)'].isin(['QR', 'C.I.'])]
         ci = {r['factura']: r for r in res.get('ci', [])}
         af = servicio.alertas_revision(res, est)
@@ -252,10 +274,12 @@ def create_app():
                           'observada': obs, 'manual': nivel == 'RESPALDO MANUAL', 'ci': ci.get(nf), 'alerta_fmt': af_por_nf.get(str(nf)), 'alerta_fecha': ad_por_nf.get(str(nf)),
                           'deshacer': e == 'CONFIRMADA POR CAJERO' or e == 'COMUNICACIÓN INTERNA', 'desde_plantilla': str(nf) in desde_pl,
                           'candidatos': servicio.candidatos(res, nf) if e in ('SIN RESPALDO', 'AMBIGUO') else [],
-                          'descartes': desc_por_nf.get(str(nf), [])})
+                          'descartes': desc_por_nf.get(str(nf), []),
+                          'motivo': servicio.motivo_confirmacion(r['TITULAR ORIGEN'], r['Razon Social'], r['Nombre Estudiante']) if e == 'POR CONFIRMAR' else ''})
         observadas = [x for x in filas if x['observada']]; conciliadas = [x for x in filas if not x['observada']]
         lista = servicio.conceptos(t)
-        return dict(bid=bid, est=est, t=t, ev=ev, pl=pl_vista, observadas=observadas, conciliadas=conciliadas, tab_inicial='observadas' if observadas else 'conciliadas',
+        return dict(bid=bid, est=est, t=t, ev=ev, panel=panel, frase_falta=servicio.frase_falta(panel), decisiones=servicio.decisiones(res, est), pl=pl_vista, observadas=observadas, conciliadas=conciliadas,
+                    tab_inicial='observadas' if observadas else 'conciliadas',
                     conceptos=lista, total=servicio.total_conceptos(lista), origen=est.get('origen'),
                     qr_conc=t['QR conciliado automático (CONCILIADA)'] + t['QR confirmado por cajero'],
                     ajenos=b[b['estado_banco'] == 'AJENO / NO CORRESPONDE AL CAJERO'].to_dict('records'),
@@ -293,8 +317,19 @@ def create_app():
                                                'anterior': antes})
             avisos = [a['detalle'] for a in res['alertas'].to_dict('records') if 'no aplicada' in a['detalle']]
             if avisos: flash(request, ' '.join(avisos), 'error')
+            else: aviso_accion(request, bid, est, u, nombre, factura.strip(), id_transaccion.strip(), res)
             return RedirectResponse(f'/borrador/{bid}', 303)
         return h
+
+    def aviso_accion(request, bid, est, u, nombre, nf, idt, res):
+        f = res['facturas']; r = f[f['Número Factura'] == nf]
+        pago = (f"{r.iloc[0]['ID TRANSACCION']} de {r.iloc[0]['TITULAR ORIGEN']}" if len(r) else idt)
+        if nombre == 'confirmar_coincidencia':
+            aviso(request, bid, est, u, f'Factura {nf} confirmada por usted.', res, donde(res, nf), nfs=[nf], recien='Recién confirmada', deshacer={'accion': 'deshacer', 'factura': nf})
+        elif nombre == 'asignar_movimiento':
+            aviso(request, bid, est, u, f'Factura {nf}: asignó el pago {pago}.', res, donde(res, nf), nfs=[nf], recien='Recién asignada', deshacer={'accion': 'deshacer', 'factura': nf})
+        else:
+            aviso(request, bid, est, u, f'Factura {nf}: se quitó su decisión.', res, donde(res, nf, volvio=True), nfs=[nf], recien='De nuevo pendiente')
 
     def _conf(est, nf, _):
         if nf and nf not in est['confirmaciones']: est['confirmaciones'].append(nf)
@@ -316,7 +351,7 @@ def create_app():
         res = alm.conciliar(bid, est); f = res['facturas'].set_index('Número Factura')
         validas = [nf for nf in pedidas if nf in f.index and f.loc[nf, 'estado_conciliacion'] == 'POR CONFIRMAR']
         if not validas:
-            flash(request, 'No hay coincidencias dudosas para confirmar (ya cambiaron de estado). Revise la lista.', 'error'); return RedirectResponse(f'/borrador/{bid}', 303)
+            flash(request, 'Ya no hay pagos por confirmar en esa lista (cambiaron de estado). Revise las facturas pendientes.', 'error'); return RedirectResponse(f'/borrador/{bid}', 303)
         nuevo = json.loads(json.dumps(est))
         for nf in validas:
             if nf not in nuevo['confirmaciones']: nuevo['confirmaciones'].append(nf)
@@ -328,7 +363,10 @@ def create_app():
             alm.auditar(u['usuario'], 'confirmar_coincidencia', {'borrador': bid, 'factura': nf, 'id_transaccion': str(f.loc[nf, 'ID TRANSACCION']), 'lote': True,
                                                                  'estado_qr': r2['totales']['Estado QR'], 'anterior': estado_de(est, nf)})
         alm.auditar(u['usuario'], 'confirmar_todas', {'borrador': bid, 'facturas': ok, 'n': len(ok)})
-        flash(request, f"Se confirmaron {len(ok)} coincidencias dudosas." if len(ok) != 1 else 'Se confirmó 1 coincidencia dudosa.', 'ok')
+        lista = ', '.join(ok)
+        aviso(request, bid, nuevo, u, (f"Confirmó {len(ok)} facturas ({lista})." if len(ok) != 1 else f'Confirmó la factura {lista}.'), r2,
+              'Pasaron a la pestaña Conciliadas.' if len(ok) != 1 else 'Pasó a la pestaña Conciliadas.', nfs=ok, recien='Recién confirmada')
+        if len(ok) > 1: request.session['flash']['msg'] += ' Puede deshacer cada una en «Lo que usted decidió en este cierre».'
         return RedirectResponse(f'/borrador/{bid}', 303)
 
     app.post('/borrador/{bid}/confirmar')(accion('confirmar_coincidencia', _conf))
@@ -347,8 +385,9 @@ def create_app():
             res = alm.conciliar(bid, nuevo)
             alm.auditar(u['usuario'], nombre, {'borrador': bid, 'factura': nf, **info, 'estado_qr': res['totales']['Estado QR']})
             if nombre == 'descartar_coincidencia':
-                flash(request, f"Descartó el pago {info['id_transaccion']} de {info['titular']} para la factura {nf}. Ahora puede elegir otro pago o reclasificarla.", 'ok')
-            else: flash(request, f"Se deshizo el descarte de la factura {nf}.", 'ok')
+                aviso(request, bid, nuevo, u, f"Descartó el pago {info['id_transaccion']} de {info['titular']} para la factura {nf}.", res, donde(res, nf)
+                      + ' Elija otro pago del banco o regístrela de otra forma.', nfs=[nf], recien='Pago descartado', deshacer={'accion': 'deshacer-descarte', 'factura': nf})
+            else: aviso(request, bid, nuevo, u, f"Se deshizo el descarte de la factura {nf}.", res, 'Vuelve a pedirle su confirmación.', nfs=[nf], recien='De nuevo pendiente')
             return RedirectResponse(f'/borrador/{bid}', 303)
         return h
 
@@ -380,7 +419,8 @@ def create_app():
         if fecha_al:
             alm.auditar(u['usuario'], 'alerta_fecha_deposito', {'borrador': bid, 'factura': nf, 'banco': info['banco'], 'codigo': info['codigo'], 'detalle': fecha_al})
             msg += f" {fecha_al} Se registró igual; Ingresos será notificado al presentar."
-        flash(request, msg, 'ambar' if (regla or fecha_al) else 'ok')
+        res = alm.conciliar(bid, nuevo)
+        aviso(request, bid, nuevo, u, msg, res, donde(res, nf), 'ambar' if (regla or fecha_al) else 'ok', nfs=[nf], recien='Recién registrada', deshacer={'accion': 'deshacer', 'factura': nf})
         return RedirectResponse(f'/borrador/{bid}', 303)
 
     @app.post('/borrador/{bid}/tarjeta')
@@ -392,7 +432,10 @@ def create_app():
             flash(request, 'Escriba el total cobrado con tarjetas en Bs (use 0 si no hubo). Ejemplo: 1191 o 1,191.50', 'error'); return RedirectResponse(f'/borrador/{bid}', 303)
         anterior = est['tarjeta']; est['tarjeta'] = tj; alm.guardar_estado(bid, est)
         alm.auditar(u['usuario'], 'tarjeta_corregida', {'borrador': bid, 'anterior': anterior, 'nuevo': tj})
-        flash(request, f'Tarjeta declarada actualizada a Bs {formato.bs(tj)}.', 'ok')
+        res = alm.conciliar(bid, est); dt = round(res['totales']['Diferencia tarjeta (declarada - sistema)'], 2)
+        aviso(request, bid, est, u, f'Total de tarjetas actualizado a Bs {formato.bs(tj)}. '
+              + ('Ahora coincide con el del sistema.' if abs(dt) < 0.005 else f"Todavía no coincide: el sistema registra Bs {formato.bs(res['totales']['Tarjeta según sistema'])}."), res,
+              tipo='ok' if abs(dt) < 0.005 else 'ambar')
         return RedirectResponse(f'/borrador/{bid}', 303)
 
     @app.post('/borrador/{bid}/plantilla')
@@ -429,7 +472,7 @@ def create_app():
                 from . import motor
                 a1 = p1 or os.path.join(alm.ruta_borrador(bid), est['archivo_movimiento']); a2 = p2 or os.path.join(alm.ruta_borrador(bid), est['archivo_banco'])
                 try: r = motor.conciliar(a1, a2, est['tarjeta'])
-                except Exception: raise ErrorUsuario('No se pudo conciliar con esos archivos: ' + servicio.MSG_A1)
+                except Exception: raise ErrorUsuario('No se pudo comparar con esos archivos: ' + servicio.MSG_A1)
                 if r['totales']['fecha_cierre'] is None: raise ErrorUsuario('El movimiento del cajero no tiene facturas válidas.')
                 est = alm.reemplazar_archivos(bid, est, p1, ext, n1, p2, n2)
                 resumen = None
@@ -440,7 +483,7 @@ def create_app():
                 flash(request, str(e), 'error'); return RedirectResponse(f'/borrador/{bid}', 303)
         alm.auditar(u['usuario'], 'archivos_reemplazados', {'borrador': bid, 'movimiento': n1, 'banco': n2, 'plantilla': n3, 'origen': est['origen']['correlativo']})
         if resumen is not None: aplicar_y_avisar(request, u, bid, est, resumen, n3 or est['plantilla'].get('nombre'), 'Archivos reemplazados: revise de nuevo las facturas observadas y las decisiones guardadas.')
-        else: flash(request, 'Archivos reemplazados. Revise de nuevo las facturas observadas y las decisiones guardadas.', 'ok')
+        else: aviso(request, bid, est, u, 'Archivos reemplazados. Revise de nuevo las facturas observadas y las decisiones guardadas.')
         return RedirectResponse(f'/borrador/{bid}', 303)
 
     @app.post('/borrador/{bid}/presentar')
